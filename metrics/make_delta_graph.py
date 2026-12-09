@@ -1,7 +1,11 @@
 """Figure 2 of the paper draft: mean paired difference in macro-AUC to full sampling (p = 1.0).
 
-Two panels: (a) subsampling at training only, i.e. the trained model is tested on all patches
-(column 100_test_auc_macro), (b) subsampling at training and inference (column test_auc_macro).
+Two regimes, each saved as its own file (no panel titles, to be stacked as sub-figures in LaTeX):
+  *_train_only.{pdf,png}       subsampling at training only, i.e. the trained model is tested on all patches
+                               (column 100_test_auc_macro)
+  *_train_inference.{pdf,png}  subsampling at training and inference (column test_auc_macro)
+Both files have the same width (one text column, 3.4 in) and the same plot area; by default only the second
+file carries the legend (--legend last|all|none). The numbers of both regimes go into one CSV.
 One line per dataset; each point is the mean over all encoder x aggregator configurations and folds of
 AUC(p) - AUC(1.0), paired within (configuration, fold).
 
@@ -22,7 +26,7 @@ Plot style (--style):
   box    (default) one box-whisker plot per ratio and dataset, drawn over all paired differences (every configuration
          x fold), boxes of different datasets offset horizontally. Box = interquartile range, line = median,
          whiskers = the most extreme values within 1.5 x IQR of the box, dots = values beyond the whiskers.
-         --bars is ignored. Output file: delta_vs_full_sampling_box.*
+         --bars is ignored. Output files: delta_vs_full_sampling_box_*.
          Each panel has its own y-range (--ylim-train-only, default -15 10; --ylim-train-inference,
          default -30 10); values beyond it are not dropped from the statistics but drawn as a triangle at
          the edge of the axis with the number of such values.
@@ -40,9 +44,9 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-REGIMES = [
-    ("100_test_auc_macro", "(a) Subsampling at training only"),
-    ("test_auc_macro", "(b) Subsampling at training and inference"),
+REGIMES = [  # column, description, file name suffix
+    ("100_test_auc_macro", "Subsampling at training only", "train_only"),
+    ("test_auc_macro", "Subsampling at training and inference", "train_inference"),
 ]
 ID_COLS = ["encoder", "model_name", "current_fold"]
 
@@ -54,6 +58,35 @@ DATASET_STYLE = {
     "TCGA-RCC": ("#56B4E9", "D"),
 }
 FALLBACK_COLORS = ["#009E73", "#CC79A7", "#999999", "#000000"]
+# ---- layout of the separate panel files ----------------------------------------------------------------------
+# Every panel is saved as its own file with a fixed axes box (in inches) and without bbox_inches="tight", so the
+# files of both regimes have exactly the same width and plot area. Stacked in LaTeX with
+# \includegraphics[width=\linewidth]{...} they are scaled identically and their axes line up.
+FIG_WIDTH = 3.4                                         # one text column of a two-column journal (in)
+AX_HEIGHT = 1.9                                         # height of the plot area (in)
+MARGIN = dict(left=0.52, right=0.06, top=0.12, bottom=0.42)
+LEGEND_ROW = 0.17                                       # height per legend row (in)
+
+
+def new_panel(legend_rows: int = 0):
+    """Figure with one axes of fixed size; legend_rows > 0 reserves room for a legend below the x-axis label."""
+    legend_h = legend_rows * LEGEND_ROW + (0.06 if legend_rows else 0.0)
+    height = MARGIN["top"] + AX_HEIGHT + MARGIN["bottom"] + legend_h
+    fig = plt.figure(figsize=(FIG_WIDTH, height))
+    ax = fig.add_axes([MARGIN["left"] / FIG_WIDTH, (MARGIN["bottom"] + legend_h) / height,
+                       (FIG_WIDTH - MARGIN["left"] - MARGIN["right"]) / FIG_WIDTH, AX_HEIGHT / height])
+    return fig, ax
+
+
+def show_legend(i: int, n: int, mode: str) -> bool:
+    """--legend last: only in the last file (bottom of the stack); all: in every file; none: nowhere."""
+    return mode == "all" or (mode == "last" and i == n - 1)
+
+
+def save_panel(fig, out_dir: Path, stem: str, suffix: str):
+    for ext in ("pdf", "png"):
+        fig.savefig(out_dir / f"{stem}_{suffix}.{ext}", dpi=300)
+
 FALLBACK_MARKERS = ["v", "P", "X", "*"]
 
 
@@ -112,7 +145,7 @@ def naive_ci(table: pd.DataFrame):
 
 def print_box_summary(summary: pd.DataFrame):
     """Print, per regime, dataset x ratio tables of the mean and the median of each box (pp)."""
-    titles = dict(REGIMES)
+    titles = {m: t for m, t, _ in REGIMES}
     pd.set_option("display.width", 200)
     for metric, g in summary.groupby("regime", sort=False):
         print(f"\n{titles.get(metric, metric)} ({metric}): mean paired difference to p = 1 (pp), "
@@ -123,7 +156,8 @@ def print_box_summary(summary: pd.DataFrame):
             print(f"\n  {stat}\n" + t.round(2).to_string().replace("\n", "\n  ").join(["  ", ""]))
 
 
-def make_box_graph(df: pd.DataFrame, out_path: str = "out/", ylims: dict | None = None, show: bool = False):
+def make_box_graph(df: pd.DataFrame, out_path: str = "out/", ylims: dict | None = None, legend: str = "last",
+                   show: bool = False):
     """Box-whisker version: one box per (ratio, dataset) over all (configuration, fold) paired differences."""
     plt.rcParams.update({
         "font.size": 8, "axes.titlesize": 9, "axes.labelsize": 8, "legend.fontsize": 8,
@@ -145,9 +179,14 @@ def make_box_graph(df: pd.DataFrame, out_path: str = "out/", ylims: dict | None 
     offsets = (np.arange(n) - (n - 1) / 2) * group_width / n
 
     ylims = ylims or {}
-    fig, axes = plt.subplots(1, len(REGIMES), figsize=(7.2, 2.9), sharey=False, squeeze=False)
+    out_dir = Path(out_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    from matplotlib.patches import Patch
+    handles = [Patch(facecolor=styles[ds][0], alpha=0.35, edgecolor=styles[ds][0], label=ds) for ds in datasets]
     rows = []
-    for ax, (metric, title) in zip(axes[0], REGIMES):
+    for k_reg, (metric, title, suffix) in enumerate(REGIMES):
+        with_legend = show_legend(k_reg, len(REGIMES), legend)
+        fig, ax = new_panel(legend_rows=1 if with_legend else 0)
         y_lo, y_hi = ylims.get(metric, (-30.0, 30.0))      # visible y-range of this panel
         for j, ds in enumerate(datasets):
             color, marker = styles[ds]
@@ -187,28 +226,24 @@ def make_box_graph(df: pd.DataFrame, out_path: str = "out/", ylims: dict | None 
         ax.set_xticklabels([f"{r:g}" for r in ratios])
         ax.set_xlim(-0.6, len(ratios) - 0.4)
         ax.set_xlabel("patch sampling ratio $p$")
-        ax.set_title(title, loc="left")
+        ax.set_ylabel("Δ AUC vs. $p$ = 1 (pp)")
         ax.grid(True, axis="y", color="0.9", lw=0.6)
-    axes[0, 0].set_ylabel("Δ AUC vs. $p$ = 1 (pp)")
-    from matplotlib.patches import Patch
-    handles = [Patch(facecolor=styles[ds][0], alpha=0.35, edgecolor=styles[ds][0], label=ds) for ds in datasets]
-    fig.legend(handles=handles, loc="lower center", ncol=len(datasets), frameon=False, bbox_to_anchor=(0.5, -0.02))
-    fig.tight_layout(rect=(0, 0.06, 1, 1))
+        if with_legend:
+            fig.legend(handles=handles, loc="lower center", ncol=len(datasets), frameon=False,
+                       bbox_to_anchor=(0.5, 0.0), fontsize=6.5, handlelength=1.2, columnspacing=0.9,
+                       handletextpad=0.4)
+        save_panel(fig, out_dir, "delta_vs_full_sampling_box", suffix)
+        if show:
+            plt.show()
+        plt.close(fig)
 
-    out_dir = Path(out_path)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / "delta_vs_full_sampling_box"
-    for ext in ("pdf", "png"):
-        fig.savefig(out.with_suffix(f".{ext}"), dpi=300, bbox_inches="tight")
     summary = pd.DataFrame(rows)
-    summary.round(3).to_csv(out.with_suffix(".csv"), index=False)  # the summary statistics per box
+    summary.round(3).to_csv(out_dir / "delta_vs_full_sampling_box.csv", index=False)  # summary statistics per box
     print_box_summary(summary)
-    if show:
-        plt.show()
-    plt.close(fig)
 
 
-def make_graph(df: pd.DataFrame, out_path: str = "out/", bars: str = "range", show: bool = False):
+def make_graph(df: pd.DataFrame, out_path: str = "out/", bars: str = "range", legend: str = "last",
+               show: bool = False):
     plt.rcParams.update({
         "font.size": 8, "axes.titlesize": 9, "axes.labelsize": 8, "legend.fontsize": 8,
         "xtick.labelsize": 7, "ytick.labelsize": 7,
@@ -224,9 +259,12 @@ def make_graph(df: pd.DataFrame, out_path: str = "out/", bars: str = "range", sh
             styles[ds] = (FALLBACK_COLORS[k % len(FALLBACK_COLORS)], FALLBACK_MARKERS[k % len(FALLBACK_MARKERS)])
             k += 1
 
-    fig, axes = plt.subplots(1, len(REGIMES), figsize=(7.2, 2.7), sharey=True, squeeze=False)
-    rows = []
-    for ax, (metric, title) in zip(axes[0], REGIMES):
+    out_dir = Path(out_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows, axes_list, figs = [], [], []
+    for k_reg, (metric, title, suffix) in enumerate(REGIMES):
+        with_legend = show_legend(k_reg, len(REGIMES), legend)
+        fig, ax = new_panel(legend_rows=1 if with_legend else 0)
         for ds in datasets:
             means, lower, upper = [], [], []
             for r in ratios:
@@ -247,21 +285,24 @@ def make_graph(df: pd.DataFrame, out_path: str = "out/", bars: str = "range", sh
         ax.set_xticklabels([f"{r:g}" for r in ratios + [1.0]])
         ax.minorticks_off()
         ax.set_xlabel("patch sampling ratio $p$")
-        ax.set_title(title, loc="left")
+        ax.set_ylabel("Δ AUC vs. $p$ = 1 (pp)")
         ax.grid(True, axis="y", color="0.9", lw=0.6)
-    axes[0, 0].set_ylabel("Δ AUC vs. $p$ = 1 (pp)")
-    axes[0, -1].legend(frameon=False, loc="lower right")
-    fig.tight_layout()
+        if with_legend:
+            h, l = ax.get_legend_handles_labels()
+            fig.legend(h, l, loc="lower center", ncol=len(datasets), frameon=False, bbox_to_anchor=(0.5, 0.0),
+                       fontsize=6.5, handlelength=1.6, columnspacing=0.9, handletextpad=0.4)
+        axes_list.append(ax), figs.append((fig, suffix))
 
-    out_dir = Path(out_path)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / "delta_vs_full_sampling"
-    for ext in ("pdf", "png"):
-        fig.savefig(out.with_suffix(f".{ext}"), dpi=300, bbox_inches="tight")
-    pd.DataFrame(rows).round(3).to_csv(out.with_suffix(".csv"), index=False)  # the plotted numbers
-    if show:
-        plt.show()
-    plt.close(fig)
+    # same y-range in both files (as the former shared y-axis)
+    lo = min(a.get_ylim()[0] for a in axes_list)
+    hi = max(a.get_ylim()[1] for a in axes_list)
+    for (fig, suffix), ax in zip(figs, axes_list):
+        ax.set_ylim(lo, hi)
+        save_panel(fig, out_dir, "delta_vs_full_sampling", suffix)
+        if show:
+            plt.show()
+        plt.close(fig)
+    pd.DataFrame(rows).round(3).to_csv(out_dir / "delta_vs_full_sampling.csv", index=False)  # the plotted numbers
 
 
 def load_result_df(path: str) -> pd.DataFrame:
@@ -282,15 +323,19 @@ def main():
                     help="box style only: visible y-range (pp) of the training-only panel; values beyond are counted at the edge")
     ap.add_argument("--ylim-train-inference", type=float, nargs=2, default=[-30.0, 10.0], metavar=("LOW", "HIGH"),
                     help="box style only: visible y-range (pp) of the training + inference panel")
+    ap.add_argument("--legend", choices=["last", "all", "none"], default="last",
+                    help="legend only in the training + inference file (default, bottom of the stack), "
+                         "in both files, or in none")
     args = ap.parse_args()
 
     df = load_result_df(args.results)
     if args.style == "box":
         make_box_graph(df, out_path=args.fig_save_dir,
                        ylims={"100_test_auc_macro": tuple(args.ylim_train_only),
-                              "test_auc_macro": tuple(args.ylim_train_inference)})
+                              "test_auc_macro": tuple(args.ylim_train_inference)},
+                       legend=args.legend)
     else:
-        make_graph(df, out_path=args.fig_save_dir, bars=args.bars)
+        make_graph(df, out_path=args.fig_save_dir, bars=args.bars, legend=args.legend)
 
 
 if __name__ == '__main__':
